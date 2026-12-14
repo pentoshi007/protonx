@@ -50,4 +50,18 @@ object Selection {
         return candidates.firstOrNull { it.displayName().lowercase() == lowered }
             ?: candidates.filter { it.displayName().lowercase().contains(lowered) }.singleOrNull()
     }
+
+    /** Resolves a connect target, including the "last connected, else fastest" fallback. */
+    fun target(
+        pool: List<Logical>,
+        target: Target,
+        includePaid: Boolean = false,
+        last: SavedServer? = null,
+    ): Logical? = when (target) {
+        Target.Fastest -> fastest(pool, includePaid)
+        Target.Last -> last?.let { byName(pool, it.server, includePaid = includePaid) }
+            ?: fastest(pool, includePaid)
+        is Target.Server -> byName(pool, target.name, target.country, includePaid)
+            ?: serversIn(pool, target.country, includePaid).firstOrNull()
+    }
 }

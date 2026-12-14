@@ -10,7 +10,7 @@ import dev.pentoshi.protonx.vpn.TunnelService
 
 abstract class BaseTileService : TileService() {
 
-    protected abstract fun connectAction(): String
+    protected abstract fun toggleAction(): String
 
     override fun onStartListening() {
         super.onStartListening()
@@ -19,9 +19,9 @@ abstract class BaseTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val phase = StateStore(this).phase
-        val running = phase == Phase.CONNECTED || phase == Phase.CONNECTING
-        TunnelService.start(this, if (running) TunnelService.ACTION_DISCONNECT else connectAction())
+        // The service reconciles the real tunnel state before deciding; the tile
+        // must not trust the saved phase, which can be stale after a process kill.
+        TunnelService.start(this, toggleAction())
         refresh()
     }
 
@@ -50,9 +50,9 @@ abstract class BaseTileService : TileService() {
 }
 
 class FastestTileService : BaseTileService() {
-    override fun connectAction(): String = TunnelService.ACTION_CONNECT_FASTEST
+    override fun toggleAction(): String = TunnelService.ACTION_TOGGLE_FASTEST
 }
 
 class LastTileService : BaseTileService() {
-    override fun connectAction(): String = TunnelService.ACTION_CONNECT_LAST
+    override fun toggleAction(): String = TunnelService.ACTION_TOGGLE_LAST
 }

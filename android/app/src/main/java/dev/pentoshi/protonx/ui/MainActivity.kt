@@ -167,11 +167,14 @@ class MainActivity : ConsentActivity() {
         binding.toggleButton.setText(
             when {
                 !signedIn -> R.string.sign_in_action
-                connected || snapshot.phase == Phase.CONNECTING -> R.string.action_disconnect
+                snapshot.phase == Phase.CONNECTING -> R.string.action_cancel
+                connected -> R.string.action_disconnect
                 else -> R.string.action_connect
             },
         )
-        binding.toggleButton.isEnabled = !busy
+        binding.toggleButton.isEnabled = snapshot.phase != Phase.DISCONNECTING
+        binding.fastestCard.isEnabled = !busy
+        binding.lastCard.isEnabled = !busy
 
         binding.fastestDetail.text = Selection.fastest(servers, includePaid)?.let { fastest ->
             "${fastest.displayName()} · ${getString(R.string.server_load, fastest.load)}"
@@ -228,10 +231,10 @@ class MainActivity : ConsentActivity() {
 
     private fun toggle() {
         if (!store.signedIn()) return openSignIn()
-        if (snapshot.phase == Phase.CONNECTED || snapshot.phase == Phase.CONNECTING) {
-            TunnelService.start(this, TunnelService.ACTION_DISCONNECT)
-        } else {
-            connect(TunnelService.ACTION_CONNECT_LAST)
+        when (snapshot.phase) {
+            Phase.CONNECTING -> TunnelService.start(this, TunnelService.ACTION_CANCEL)
+            Phase.CONNECTED -> TunnelService.start(this, TunnelService.ACTION_DISCONNECT)
+            else -> connect(TunnelService.ACTION_CONNECT_LAST)
         }
     }
 

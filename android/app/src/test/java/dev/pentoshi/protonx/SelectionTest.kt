@@ -2,7 +2,9 @@ package dev.pentoshi.protonx
 
 import dev.pentoshi.protonx.core.Entry
 import dev.pentoshi.protonx.core.Logical
+import dev.pentoshi.protonx.core.SavedServer
 import dev.pentoshi.protonx.core.Selection
+import dev.pentoshi.protonx.core.Target
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -79,5 +81,29 @@ class SelectionTest {
         assertEquals("US-FREE#1", Selection.byName(pool, "US-FREE#1")?.displayName())
         assertEquals("US-FREE#1", Selection.byName(pool, "us-free", country = "US")?.displayName())
         assertNull(Selection.byName(pool, "DE-FREE#1"))
+    }
+
+    @Test
+    fun lastTargetFallsBackToFastestWhenTheSavedServerIsGone() {
+        val last = SavedServer(
+            country = "DE",
+            server = "DE-FREE#9",
+            label = "DE-FREE#9",
+            city = "Frankfurt",
+            load = 1,
+            tier = "free",
+        )
+        assertEquals("NL-FREE#2", Selection.target(pool, Target.Last, last = last)?.displayName())
+    }
+
+    @Test
+    fun serverTargetFallsBackToTheLowestLoadServerInItsCountry() {
+        assertEquals("NL-FREE#2", Selection.target(pool, Target.Server("NL", "NL-FREE#99"))?.displayName())
+    }
+
+    @Test
+    fun fastestTargetIgnoresPaidServersUnlessAsked() {
+        assertEquals("NL-FREE#2", Selection.target(pool, Target.Fastest)?.displayName())
+        assertEquals("US-PLUS#1", Selection.target(pool, Target.Fastest, includePaid = true)?.displayName())
     }
 }

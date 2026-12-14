@@ -51,16 +51,26 @@ object Notifications {
             .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
-        if (phase == Phase.CONNECTED) {
-            builder.addAction(0, context.getString(R.string.notif_disconnect), disconnectIntent(context))
+        when (phase) {
+            Phase.CONNECTED -> builder.addAction(
+                0,
+                context.getString(R.string.notif_disconnect),
+                serviceIntent(context, TunnelService.ACTION_DISCONNECT, 1),
+            )
+            Phase.CONNECTING -> builder.addAction(
+                0,
+                context.getString(R.string.action_cancel),
+                serviceIntent(context, TunnelService.ACTION_CANCEL, 2),
+            )
+            else -> Unit
         }
         return builder.build()
     }
 
-    private fun disconnectIntent(context: Context): PendingIntent = PendingIntent.getForegroundService(
+    private fun serviceIntent(context: Context, action: String, code: Int): PendingIntent = PendingIntent.getForegroundService(
         context,
-        1,
-        Intent(context, TunnelService::class.java).setAction(TunnelService.ACTION_DISCONNECT),
+        code,
+        Intent(context, TunnelService::class.java).setAction(action),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 

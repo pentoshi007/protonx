@@ -56,7 +56,15 @@ class StatusWidgetProvider : AppWidgetProvider() {
             )
             views.setOnClickPendingIntent(
                 R.id.widgetToggle,
-                serviceIntent(context, if (active) TunnelService.ACTION_DISCONNECT else TunnelService.ACTION_TOGGLE, 1),
+                serviceIntent(
+                    context,
+                    when (snapshot.phase) {
+                        Phase.CONNECTING -> TunnelService.ACTION_CANCEL
+                        Phase.CONNECTED -> TunnelService.ACTION_DISCONNECT
+                        else -> TunnelService.ACTION_TOGGLE
+                    },
+                    1,
+                ),
             )
             views.setOnClickPendingIntent(
                 R.id.widgetFastest,

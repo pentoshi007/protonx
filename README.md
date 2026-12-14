@@ -142,7 +142,9 @@ Open ProtonX and sign in. The main screen shows the tunnel state in the ring aro
 - **Connect** uses the last server, or the fastest one the first time.
 - **Fastest server** picks the free server with the lowest load right now.
 - **Last connected** repeats your previous server.
-- The list below searches countries; tap one to see its servers sorted by load, then tap a server to connect.
+- While a connection is being set up, the main button becomes **Cancel**; the notification has the same action.
+- The server list refreshes itself once it is more than ten minutes old, and again before connecting if the target is missing from it.
+- Countries show their flag, and tapping one lists its servers sorted by load; tap a server to connect.
 
 Android asks for VPN permission the first time. Allow it once; later connects never ask again. While connected, the notification shows the server and a **Disconnect** action.
 

@@ -10,6 +10,7 @@ import dev.pentoshi.protonx.core.Phase
 import dev.pentoshi.protonx.core.Target
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -23,24 +24,43 @@ class TunnelService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var tunnel: TunnelController
 
+    @Volatile
+    private var work: Job? = null
+
     override fun onCreate() {
         super.onCreate()
         tunnel = ProtonXApp.of(this).tunnel
         Notifications.createChannel(this)
-        startForeground(Notifications.ID, Notifications.build(this, Phase.CONNECTING, null, null))
+        startForeground(
+            Notifications.ID,
+            Notifications.build(
+                this,
+                tunnel.store.phase,
+                tunnel.store.currentServer()?.label,
+                tunnel.store.lastError,
+            ),
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         if (action == null) {
-            finishIfIdle()
+            // A restarted service may inherit a stale CONNECTING phase; settle it first.
+            launchWork(replace = true) { tunnel.reconcile() }
             return START_NOT_STICKY
         }
         val country = intent.getStringExtra(EXTRA_COUNTRY)
         val server = intent.getStringExtra(EXTRA_SERVER)
-        scope.launch {
-            handle(action, country, server)
-            finishIfIdle()
+        when (action) {
+            ACTION_CONNECT_FASTEST -> connect(Target.Fastest)
+            ACTION_CONNECT_LAST -> connect(Target.Last)
+            ACTION_CONNECT_SERVER -> connect(
+                if (country != null && server != null) Target.Server(country, server) else Target.Last,
+            )
+            ACTION_TOGGLE_FASTEST -> toggle(Target.Fastest)
+            ACTION_TOGGLE_LAST, ACTION_TOGGLE -> toggle(Target.Last)
+            ACTION_CANCEL -> cancelConnect()
+            ACTION_DISCONNECT -> disconnect()
         }
         return START_NOT_STICKY
     }
@@ -52,36 +72,66 @@ class TunnelService : Service() {
         super.onDestroy()
     }
 
-    private suspend fun handle(action: String, country: String?, server: String?) {
-        when (action) {
-            ACTION_CONNECT_FASTEST -> connect(Target.Fastest)
-            ACTION_CONNECT_LAST -> connect(Target.Last)
-            ACTION_CONNECT_SERVER -> connect(
-                if (country != null && server != null) Target.Server(country, server)
-                else Target.Last,
-            )
-            ACTION_DISCONNECT -> tunnel.disconnect()
-            ACTION_TOGGLE -> if (isActive()) tunnel.disconnect() else connect(Target.Last)
+    /**
+     * One worker at a time. Repeated connects are ignored instead of queued (a
+     * queued second connect used to tear down the tunnel the first one built),
+     * while disconnect and cancel pre-empt the worker.
+     */
+    private fun launchWork(replace: Boolean, block: suspend () -> Unit) {
+        val previous = work
+        if (previous?.isActive == true && !replace) return
+        val job = scope.launch {
+            previous?.join()
+            runCatching { block() }
         }
-        StateBroadcast.send(this)
+        work = job
+        // A superseded worker must not stop the service while its replacement starts.
+        job.invokeOnCompletion { if (work === job) finishIfIdle() }
+        previous?.cancel()
     }
 
-    private suspend fun connect(target: Target) {
-        Notifications.update(this, Phase.CONNECTING, null, null)
-        val snapshot = runCatching { tunnel.connect(target) }.getOrNull()
-        val phase = snapshot?.phase ?: Phase.ERROR
-        Notifications.update(this, phase, snapshot?.server?.label, snapshot?.error ?: tunnel.store.lastError)
+    private fun connect(target: Target) {
+        launchWork(replace = false) { tunnel.connect(target) }
     }
 
-    private fun isActive(): Boolean {
-        val phase = tunnel.store.phase
-        return phase == Phase.CONNECTED || phase == Phase.CONNECTING
+    /** Tiles mean "toggle": connect when idle, disconnect when connected, cancel while connecting. */
+    private fun toggle(target: Target) {
+        if (work?.isActive == true && tunnel.store.phase == Phase.CONNECTING) {
+            cancelConnect()
+            return
+        }
+        launchWork(replace = true) {
+            tunnel.reconcile()
+            if (tunnel.store.phase == Phase.CONNECTED) tunnel.disconnect() else tunnel.connect(target)
+        }
+    }
+
+    private fun cancelConnect() {
+        val running = work
+        if (running?.isActive == true) {
+            running.cancel()
+            tunnel.markCancelled()
+            Notifications.update(this, Phase.IDLE, null, null)
+            return
+        }
+        // A killed process can leave CONNECTING behind with no worker to cancel.
+        launchWork(replace = true) {
+            tunnel.reconcile()
+            if (tunnel.store.phase == Phase.CONNECTED) tunnel.disconnect()
+        }
+    }
+
+    private fun disconnect() {
+        val connectInFlight = work?.isActive == true && tunnel.store.phase == Phase.CONNECTING
+        launchWork(replace = connectInFlight) { tunnel.disconnect() }
     }
 
     private fun finishIfIdle() {
-        if (isActive() || tunnel.store.phase == Phase.DISCONNECTING) return
+        if (work?.isActive == true) return
+        val phase = tunnel.store.phase
+        if (phase == Phase.CONNECTED || phase == Phase.CONNECTING || phase == Phase.DISCONNECTING) return
         // An error notification should survive the service so the user sees why.
-        stopForeground(if (tunnel.store.phase == Phase.ERROR) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
+        stopForeground(if (phase == Phase.ERROR) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -89,8 +139,11 @@ class TunnelService : Service() {
         const val ACTION_CONNECT_FASTEST = "dev.pentoshi.protonx.CONNECT_FASTEST"
         const val ACTION_CONNECT_LAST = "dev.pentoshi.protonx.CONNECT_LAST"
         const val ACTION_CONNECT_SERVER = "dev.pentoshi.protonx.CONNECT_SERVER"
+        const val ACTION_TOGGLE_FASTEST = "dev.pentoshi.protonx.TOGGLE_FASTEST"
+        const val ACTION_TOGGLE_LAST = "dev.pentoshi.protonx.TOGGLE_LAST"
         const val ACTION_DISCONNECT = "dev.pentoshi.protonx.DISCONNECT"
         const val ACTION_TOGGLE = "dev.pentoshi.protonx.TOGGLE"
+        const val ACTION_CANCEL = "dev.pentoshi.protonx.CANCEL"
         const val EXTRA_COUNTRY = "country"
         const val EXTRA_SERVER = "server"
 

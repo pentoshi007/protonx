@@ -29,4 +29,12 @@ class CatalogStore(context: Context) {
             throw IllegalStateException("could not store the server list")
         }
     }
+
+    companion object {
+        /** Load numbers move fast; a ten-minute-old list is still good enough to connect. */
+        const val TTL_MS = 10 * 60_000L
+
+        fun isStale(fetchedAt: Long, now: Long = System.currentTimeMillis()): Boolean =
+            fetchedAt <= 0 || now - fetchedAt > TTL_MS
+    }
 }

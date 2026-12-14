@@ -4,6 +4,7 @@ import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import dev.pentoshi.protonx.R
+import dev.pentoshi.protonx.core.CountryFlags
 import dev.pentoshi.protonx.core.CountryNames
 import dev.pentoshi.protonx.core.CountryRow
 import dev.pentoshi.protonx.core.Logical
@@ -28,7 +29,8 @@ class CountryAdapter(private val onClick: (CountryRow) -> Unit) : RecyclerView.A
 
     inner class Holder(private val binding: ItemCountryBinding) : RecyclerView.ViewHolder(binding.root) {
         fun bind(row: CountryRow) {
-            binding.countryCode.text = row.code
+            binding.countryCode.text = CountryFlags.emoji(row.code)
+            binding.countryCode.contentDescription = row.name
             binding.countryName.text = row.name
             binding.countryDetail.text = binding.root.context.getString(R.string.server_count, row.servers)
             binding.countryLoad.text = binding.root.context.getString(R.string.server_load, row.bestLoad)
@@ -61,7 +63,8 @@ class ServerAdapter(
             val context = binding.root.context
             binding.serverName.text = logical.displayName()
             val city = logical.city.ifBlank { CountryNames.of(logical.exitCountry) }
-            binding.serverDetail.text = "$city · ${context.getString(R.string.server_load, logical.load)}"
+            binding.serverDetail.text =
+                "${CountryFlags.emoji(logical.exitCountry)} $city · ${context.getString(R.string.server_load, logical.load)}"
             binding.serverActive.visibility =
                 if (active() == logical.displayName()) android.view.View.VISIBLE else android.view.View.GONE
             binding.root.setOnClickListener { onClick(logical) }

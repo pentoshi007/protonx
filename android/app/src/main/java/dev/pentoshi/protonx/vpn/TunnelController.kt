@@ -24,11 +24,15 @@ import dev.pentoshi.protonx.core.WgConfig
 import dev.pentoshi.protonx.data.CatalogStore
 import dev.pentoshi.protonx.data.StateStore
 import dev.pentoshi.protonx.net.FlowProbe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -62,14 +66,27 @@ class TunnelController(context: Context) {
 
     suspend fun connect(target: Target): Snapshot = mutex.withLock {
         if (store.session() == null) throw SessionExpired("Sign in to Proton first.")
+        val wasConnected = store.phase == Phase.CONNECTED && isTunnelUp()
+        val previousServer = store.currentServer()
         store.phase = Phase.CONNECTING
         store.lastError = null
         StateBroadcast.send(app)
         try {
             val logical = resolve(target)
+            currentCoroutineContext().ensureActive()
+            // Repeating the shortcut you are already on must not drop a healthy tunnel.
+            if (wasConnected && previousServer?.server == logical.displayName()) {
+                store.phase = Phase.CONNECTED
+                StateBroadcast.send(app)
+                return@withLock store.snapshot()
+            }
             val entry = logical.wireguardEntries.firstOrNull()
                 ?: throw TunnelFailure("${logical.displayName()} has no WireGuard entry.")
             val identity = acceptedIdentity()
+            currentCoroutineContext().ensureActive()
+            // Switching servers on top of a live tunnel is what made quick taps fail.
+            ensureTunnelDown()
+            currentCoroutineContext().ensureActive()
             // A slow handshake is not a rejected key: give the same key a second
             // window, then rotate once, which is the only case Proton needs.
             if (!bringUp(entry, identity) && !bringUp(entry, identity) &&
@@ -86,7 +103,18 @@ class TunnelController(context: Context) {
             Notifications.update(app, Phase.CONNECTED, server.label, null)
             StateBroadcast.send(app)
             store.snapshot()
+        } catch (cancel: CancellationException) {
+            // The user cancelled: leave a clean, idle state instead of an error.
+            withContext(NonCancellable) {
+                stopTunnel()
+                Notifications.cancel(app)
+                StateBroadcast.send(app)
+            }
+            throw cancel
         } catch (error: Exception) {
+            // A blocking HTTP call only returns at its timeout; if the user cancelled
+            // meanwhile, report cancellation rather than a fake network error.
+            currentCoroutineContext().ensureActive()
             stopTunnel()
             Notifications.cancel(app)
             store.phase = Phase.ERROR
@@ -105,14 +133,35 @@ class TunnelController(context: Context) {
         store.snapshot()
     }
 
-    suspend fun reconcile() {
-        if (store.phase != Phase.CONNECTED) return
-        val running = withContext(Dispatchers.IO) {
+    /**
+     * Immediate feedback for a cancelled connect. The worker still owns the mutex
+     * and finishes its own cleanup; this only stops the UI from looking stuck
+     * while a blocking network call runs out its timeout.
+     */
+    fun markCancelled() {
+        if (store.phase != Phase.CONNECTING) return
+        store.phase = Phase.IDLE
+        StateBroadcast.send(app)
+    }
+
+    /**
+     * Trust the backend over the saved phase. A process killed mid-connect used to
+     * leave CONNECTING behind forever, which disabled every connect surface.
+     */
+    suspend fun reconcile() = mutex.withLock {
+        val phase = store.phase
+        if (phase == Phase.IDLE || phase == Phase.ERROR) return@withLock
+        val up = withContext(Dispatchers.IO) {
             runCatching { backend.getState(tunnel) == Tunnel.State.UP }.getOrDefault(false)
         }
-        if (running) return
-        store.phase = Phase.IDLE
-        store.setCurrentServer(null)
+        if (phase == Phase.CONNECTED && up) return@withLock
+        if (phase != Phase.CONNECTED && up) {
+            // No coroutine owns this tunnel any more; drop it instead of stacking a second one.
+            withContext(NonCancellable) { stopTunnel() }
+        } else {
+            store.phase = Phase.IDLE
+            store.setCurrentServer(null)
+        }
         Notifications.cancel(app)
         StateBroadcast.send(app)
     }
@@ -120,14 +169,23 @@ class TunnelController(context: Context) {
     /** Safe from any dispatcher: the HTTP work happens off the main thread. */
     suspend fun loadServers(force: Boolean): List<Logical> = withContext(Dispatchers.IO) {
         val cached = catalog.load()
-        if (!force && cached != null) return@withContext cached.servers
-        val payload = api.logicals()
-        val servers = Logicals.parse(payload)
-        if (servers.isEmpty()) throw TunnelFailure("Proton returned no servers.")
-        val now = System.currentTimeMillis()
-        catalog.save(payload, now)
-        store.catalogFetchedAt = now
-        servers
+        if (!force && cached != null && !CatalogStore.isStale(cached.fetchedAt)) {
+            return@withContext cached.servers
+        }
+        try {
+            val payload = api.logicals()
+            val servers = Logicals.parse(payload)
+            if (servers.isEmpty()) throw TunnelFailure("Proton returned no servers.")
+            val now = System.currentTimeMillis()
+            catalog.save(payload, now)
+            store.catalogFetchedAt = now
+            servers
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            // A stale list still connects; only an explicit refresh reports the failure.
+            if (!force && cached != null) cached.servers else throw error
+        }
     }
 
     fun cachedServers(): List<Logical> = catalog.load()?.servers ?: emptyList()
@@ -147,24 +205,19 @@ class TunnelController(context: Context) {
     }
 
     private suspend fun resolve(target: Target): Logical {
-        val pool = loadServers(force = false)
         val includePaid = store.showPaid
-        return when (target) {
-            Target.Fastest -> Selection.fastest(pool, includePaid)
-                ?: throw TunnelFailure("No free server is available right now.")
-
-            Target.Last -> store.lastServer()
-                ?.let { last ->
-                    Selection.byName(pool, last.server, includePaid = includePaid)
-                        ?: Selection.fastest(pool, includePaid)
-                }
-                ?: Selection.fastest(pool, includePaid)
-                ?: throw TunnelFailure("No free server is available right now.")
-
-            is Target.Server -> Selection.byName(pool, target.name, target.country, includePaid)
-                ?: Selection.serversIn(pool, target.country, includePaid).firstOrNull()
-                ?: throw TunnelFailure("${target.country} has no available server.")
-        }
+        val last = store.lastServer()
+        val cached = loadServers(force = false)
+        Selection.target(cached, target, includePaid, last)?.let { return it }
+        // The cached list may predate a retired or brand-new server; refresh once.
+        val refreshed = runCatching { loadServers(force = true) }.getOrElse { cached }
+        return Selection.target(refreshed, target, includePaid, last)
+            ?: throw TunnelFailure(
+                when (target) {
+                    is Target.Server -> "${target.country} has no available server."
+                    else -> "No free server is available right now."
+                },
+            )
     }
 
     private fun acceptedIdentity(): Identity {
@@ -185,6 +238,18 @@ class TunnelController(context: Context) {
         return replacement
     }
 
+    private fun isTunnelUp(): Boolean =
+        runCatching { backend.getState(tunnel) == Tunnel.State.UP }.getOrDefault(false)
+
+    /** A stale UP tunnel makes the next setState fail, so replace instead of stack. */
+    private fun ensureTunnelDown() {
+        runCatching {
+            if (backend.getState(tunnel) != Tunnel.State.DOWN) {
+                backend.setState(tunnel, Tunnel.State.DOWN, null)
+            }
+        }
+    }
+
     private suspend fun bringUp(entry: Entry, identity: Identity): Boolean {
         val config = WgConfig.render(identity.x25519PrivateKey, entry.x25519, entry.endpointHost, entry.port)
         backend.setState(tunnel, Tunnel.State.UP, Config.parse(config.reader().buffered()))
@@ -201,6 +266,7 @@ class TunnelController(context: Context) {
         val deadline = System.currentTimeMillis() + timeoutMs
         var round = 0
         while (System.currentTimeMillis() < deadline) {
+            currentCoroutineContext().ensureActive()
             if (FlowProbe.reachesInternet(timeoutMs = 1_200)) return true
             if (round % 2 == 1 && FlowProbe.httpsReachable(timeoutMs = 3_500)) return true
             round++
